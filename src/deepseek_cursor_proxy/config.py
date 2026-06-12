@@ -9,7 +9,6 @@ import yaml
 
 APP_DIR_NAME = ".deepseek-cursor-proxy"
 CONFIG_FILE_NAME = "config.yaml"
-REASONING_CONTENT_FILE_NAME = "reasoning_content.sqlite3"
 
 TRUE_VALUES = {"1", "true", "yes", "on"}
 FALSE_VALUES = {"0", "false", "no", "off"}
@@ -31,6 +30,12 @@ DEFAULT_CORS = False
 DEFAULT_MISSING_REASONING_STRATEGY = "recover"
 DEFAULT_REASONING_CACHE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_REASONING_CACHE_MAX_ROWS = 100_000
+
+DEFAULT_MYSQL_HOST = "127.0.0.1"
+DEFAULT_MYSQL_PORT = 3306
+DEFAULT_MYSQL_USER = "zhang"
+DEFAULT_MYSQL_PASSWORD = "123456"
+DEFAULT_MYSQL_DATABASE = "ds-proxy"
 
 DEFAULT_CONFIG_HEADER = (
     "# This file was created automatically at ~/.deepseek-cursor-proxy/config.yaml."
@@ -55,11 +60,26 @@ request_timeout: {DEFAULT_REQUEST_TIMEOUT:g}
 max_request_body_bytes: {DEFAULT_MAX_REQUEST_BODY_BYTES}
 cors: {str(DEFAULT_CORS).lower()}
 
-reasoning_content_path: {REASONING_CONTENT_FILE_NAME}
+mysql:
+  host: {DEFAULT_MYSQL_HOST}
+  port: {DEFAULT_MYSQL_PORT}
+  user: {DEFAULT_MYSQL_USER}
+  password: {DEFAULT_MYSQL_PASSWORD}
+  database: {DEFAULT_MYSQL_DATABASE}
+
 missing_reasoning_strategy: {DEFAULT_MISSING_REASONING_STRATEGY}
 reasoning_cache_max_age_seconds: {DEFAULT_REASONING_CACHE_MAX_AGE_SECONDS}
 reasoning_cache_max_rows: {DEFAULT_REASONING_CACHE_MAX_ROWS}
 """
+
+
+@dataclass(frozen=True)
+class MysqlConfig:
+    host: str = DEFAULT_MYSQL_HOST
+    port: int = DEFAULT_MYSQL_PORT
+    user: str = DEFAULT_MYSQL_USER
+    password: str = DEFAULT_MYSQL_PASSWORD
+    database: str = DEFAULT_MYSQL_DATABASE
 
 
 def default_app_dir() -> Path:
@@ -68,10 +88,6 @@ def default_app_dir() -> Path:
 
 def default_config_path() -> Path:
     return default_app_dir() / CONFIG_FILE_NAME
-
-
-def default_reasoning_content_path() -> Path:
-    return default_app_dir() / REASONING_CONTENT_FILE_NAME
 
 
 def populate_default_config_file(config_path: Path) -> None:
@@ -159,15 +175,6 @@ def as_float(value: Any, default: float) -> float:
         return default
 
 
-def as_path(value: Any, default_path: Path, relative_base: Path) -> Path:
-    if value is MISSING or value is None or value == "":
-        return default_path
-    candidate_path = Path(str(value)).expanduser()
-    if candidate_path.is_absolute():
-        return candidate_path
-    return relative_base / candidate_path
-
-
 def settings_from_config(
     config_path: str | Path | None,
 ) -> tuple[dict[str, Any], Path]:
@@ -191,6 +198,47 @@ def normalize_missing_reasoning_strategy(value: Any) -> str:
     return DEFAULT_MISSING_REASONING_STRATEGY
 
 
+def parse_mysql_config(settings: Mapping[str, Any]) -> MysqlConfig:
+    mysql_settings = setting_value(settings, "mysql")
+    if isinstance(mysql_settings, Mapping):
+        source = mysql_settings
+    else:
+        source = settings
+
+    return MysqlConfig(
+        host=as_str(
+            setting_value(source, "host")
+            if isinstance(mysql_settings, Mapping)
+            else setting_value(settings, "mysql_host"),
+            DEFAULT_MYSQL_HOST,
+        ),
+        port=as_int(
+            setting_value(source, "port")
+            if isinstance(mysql_settings, Mapping)
+            else setting_value(settings, "mysql_port"),
+            DEFAULT_MYSQL_PORT,
+        ),
+        user=as_str(
+            setting_value(source, "user")
+            if isinstance(mysql_settings, Mapping)
+            else setting_value(settings, "mysql_user"),
+            DEFAULT_MYSQL_USER,
+        ),
+        password=as_str(
+            setting_value(source, "password")
+            if isinstance(mysql_settings, Mapping)
+            else setting_value(settings, "mysql_password"),
+            DEFAULT_MYSQL_PASSWORD,
+        ),
+        database=as_str(
+            setting_value(source, "database")
+            if isinstance(mysql_settings, Mapping)
+            else setting_value(settings, "mysql_database"),
+            DEFAULT_MYSQL_DATABASE,
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class ProxyConfig:
     host: str = DEFAULT_HOST
@@ -201,7 +249,7 @@ class ProxyConfig:
     reasoning_effort: str = DEFAULT_REASONING_EFFORT
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
-    reasoning_content_path: Path = field(default_factory=default_reasoning_content_path)
+    mysql: MysqlConfig = field(default_factory=MysqlConfig)
     missing_reasoning_strategy: str = DEFAULT_MISSING_REASONING_STRATEGY
     reasoning_cache_max_age_seconds: int = DEFAULT_REASONING_CACHE_MAX_AGE_SECONDS
     reasoning_cache_max_rows: int = DEFAULT_REASONING_CACHE_MAX_ROWS
@@ -218,8 +266,7 @@ class ProxyConfig:
         cls: type[ProxyConfig],
         config_path: str | Path | None = None,
     ) -> "ProxyConfig":
-        settings, resolved_config_path = settings_from_config(config_path)
-        config_dir = resolved_config_path.parent
+        settings, _resolved_config_path = settings_from_config(config_path)
 
         return cls(
             host=as_str(
@@ -251,11 +298,7 @@ class ProxyConfig:
                 setting_value(settings, "max_request_body_bytes"),
                 DEFAULT_MAX_REQUEST_BODY_BYTES,
             ),
-            reasoning_content_path=as_path(
-                setting_value(settings, "reasoning_content_path"),
-                default_reasoning_content_path(),
-                config_dir,
-            ),
+            mysql=parse_mysql_config(settings),
             missing_reasoning_strategy=normalize_missing_reasoning_strategy(
                 setting_value(settings, "missing_reasoning_strategy")
             ),

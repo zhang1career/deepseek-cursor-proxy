@@ -15,11 +15,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 import zlib
 
-from .config import (
-    ProxyConfig,
-    default_config_path,
-    default_reasoning_content_path,
-)
+from .config import ProxyConfig, default_config_path
 from .logging import (
     LOG,
     TerminalSpinner,
@@ -878,14 +874,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["low", "medium", "high", "max", "xhigh"],
         help="DeepSeek reasoning effort, default from config or max",
     )
-    parser.add_argument(
-        "--reasoning-content-path",
-        type=Path,
-        help=(
-            "SQLite reasoning_content cache path, "
-            f"default {default_reasoning_content_path()}"
-        ),
-    )
+    parser.add_argument("--mysql-host", help="MySQL host for reasoning cache")
+    parser.add_argument("--mysql-port", type=int, help="MySQL port for reasoning cache")
+    parser.add_argument("--mysql-user", help="MySQL user for reasoning cache")
+    parser.add_argument("--mysql-password", help="MySQL password for reasoning cache")
+    parser.add_argument("--mysql-database", help="MySQL database for reasoning cache")
     parser.add_argument(
         "--ngrok",
         action=argparse.BooleanOptionalAction,
@@ -976,7 +969,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--clear-reasoning-cache",
         action="store_true",
-        help="Clear the local reasoning_content SQLite cache and exit",
+        help="Clear the reasoning_content MySQL cache and exit",
     )
     return parser
 
@@ -1264,8 +1257,19 @@ def main(argv: list[str] | None = None) -> int:
         updates["thinking"] = args.thinking
     if args.reasoning_effort is not None:
         updates["reasoning_effort"] = args.reasoning_effort
-    if args.reasoning_content_path is not None:
-        updates["reasoning_content_path"] = args.reasoning_content_path
+    mysql_updates: dict[str, Any] = {}
+    if args.mysql_host is not None:
+        mysql_updates["host"] = args.mysql_host
+    if args.mysql_port is not None:
+        mysql_updates["port"] = args.mysql_port
+    if args.mysql_user is not None:
+        mysql_updates["user"] = args.mysql_user
+    if args.mysql_password is not None:
+        mysql_updates["password"] = args.mysql_password
+    if args.mysql_database is not None:
+        mysql_updates["database"] = args.mysql_database
+    if mysql_updates:
+        updates["mysql"] = replace(config.mysql, **mysql_updates)
     if args.ngrok is not None:
         updates["ngrok"] = args.ngrok
     if args.ngrok_url is not None:
@@ -1299,7 +1303,7 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging(verbose=config.verbose)
     warn_if_insecure_upstream(config.upstream_base_url)
     store = ReasoningStore(
-        config.reasoning_content_path,
+        config.mysql,
         max_age_seconds=config.reasoning_cache_max_age_seconds,
         max_rows=config.reasoning_cache_max_rows,
     )
@@ -1353,7 +1357,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         LOG.info("display_reasoning: %s", display_reasoning)
         LOG.info("missing_reasoning_strategy: %s", config.missing_reasoning_strategy)
-        LOG.info("reasoning_cache: %s", config.reasoning_content_path)
+        LOG.info(
+            "reasoning_cache: mysql://%s@%s:%s/%s",
+            config.mysql.user,
+            config.mysql.host,
+            config.mysql.port,
+            config.mysql.database,
+        )
         LOG.warning(
             "verbose logging enabled; prompts and code may be written to stdout"
         )

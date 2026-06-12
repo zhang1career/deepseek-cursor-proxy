@@ -10,6 +10,11 @@ from unittest.mock import patch
 from deepseek_cursor_proxy.config import (
     DEFAULT_COLLAPSIBLE_REASONING,
     DEFAULT_MISSING_REASONING_STRATEGY,
+    DEFAULT_MYSQL_DATABASE,
+    DEFAULT_MYSQL_HOST,
+    DEFAULT_MYSQL_PASSWORD,
+    DEFAULT_MYSQL_PORT,
+    DEFAULT_MYSQL_USER,
     DEFAULT_NGROK,
     DEFAULT_PORT,
     DEFAULT_REASONING_CACHE_MAX_AGE_SECONDS,
@@ -17,9 +22,9 @@ from deepseek_cursor_proxy.config import (
     DEFAULT_THINKING,
     DEFAULT_UPSTREAM_MODEL,
     DEFAULT_VERBOSE,
+    MysqlConfig,
     ProxyConfig,
     default_config_path,
-    default_reasoning_content_path,
 )
 
 
@@ -31,14 +36,7 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(
                 default_config_path(), home / ".deepseek-cursor-proxy" / "config.yaml"
             )
-            self.assertEqual(
-                default_reasoning_content_path(),
-                home / ".deepseek-cursor-proxy" / "reasoning_content.sqlite3",
-            )
-            self.assertEqual(
-                ProxyConfig().reasoning_content_path,
-                home / ".deepseek-cursor-proxy" / "reasoning_content.sqlite3",
-            )
+            self.assertEqual(ProxyConfig().mysql, MysqlConfig())
             self.assertEqual(ProxyConfig().ngrok, DEFAULT_NGROK)
             self.assertIsNone(ProxyConfig().ngrok_url)
             self.assertEqual(
@@ -78,6 +76,8 @@ class ConfigTests(unittest.TestCase):
                 f"{str(DEFAULT_COLLAPSIBLE_REASONING).lower()}",
                 config_text,
             )
+            self.assertIn(f"host: {DEFAULT_MYSQL_HOST}", config_text)
+            self.assertIn(f"database: {DEFAULT_MYSQL_DATABASE}", config_text)
             self.assertEqual(stat.S_IMODE(config_path.stat().st_mode), 0o600)
             self.assertEqual(config.upstream_model, DEFAULT_UPSTREAM_MODEL)
             self.assertEqual(config.ngrok, DEFAULT_NGROK)
@@ -95,6 +95,11 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(
                 config.reasoning_cache_max_rows, DEFAULT_REASONING_CACHE_MAX_ROWS
             )
+            self.assertEqual(config.mysql.host, DEFAULT_MYSQL_HOST)
+            self.assertEqual(config.mysql.port, DEFAULT_MYSQL_PORT)
+            self.assertEqual(config.mysql.user, DEFAULT_MYSQL_USER)
+            self.assertEqual(config.mysql.password, DEFAULT_MYSQL_PASSWORD)
+            self.assertEqual(config.mysql.database, DEFAULT_MYSQL_DATABASE)
 
     def test_missing_explicit_config_file_is_not_populated(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -116,7 +121,6 @@ class ConfigTests(unittest.TestCase):
     def test_loads_config_from_user_yaml_file(self) -> None:
         with TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / "config.yaml"
-            reasoning_content_path = Path(temp_dir) / "reasoning_content.sqlite3"
             config_path.write_text(
                 "\n".join(
                     [
@@ -133,7 +137,12 @@ class ConfigTests(unittest.TestCase):
                         "cors: true",
                         "display_reasoning: false",
                         "collasible_reasoning: false",
-                        f"reasoning_content_path: {reasoning_content_path}",
+                        "mysql:",
+                        "  host: mysql",
+                        "  port: 3307",
+                        "  user: proxy",
+                        "  password: secret",
+                        "  database: ds-proxy-test",
                         "missing_reasoning_strategy: reject",
                         "reasoning_cache_max_age_seconds: 60",
                         "reasoning_cache_max_rows: 50",
@@ -158,7 +167,11 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(config.cors)
         self.assertFalse(config.display_reasoning)
         self.assertFalse(config.collapsible_reasoning)
-        self.assertEqual(config.reasoning_content_path, reasoning_content_path)
+        self.assertEqual(config.mysql.host, "mysql")
+        self.assertEqual(config.mysql.port, 3307)
+        self.assertEqual(config.mysql.user, "proxy")
+        self.assertEqual(config.mysql.password, "secret")
+        self.assertEqual(config.mysql.database, "ds-proxy-test")
         self.assertEqual(config.missing_reasoning_strategy, "reject")
         self.assertEqual(config.reasoning_cache_max_age_seconds, 60)
         self.assertEqual(config.reasoning_cache_max_rows, 50)
@@ -201,15 +214,17 @@ class ConfigTests(unittest.TestCase):
             config = ProxyConfig.from_file(config_path=config_path)
         self.assertIsNone(config.ngrok_url)
 
-    def test_relative_reasoning_content_path_in_config_is_relative_to_config_file(
-        self,
-    ) -> None:
+    def test_flat_mysql_config_keys_are_supported(self) -> None:
         with TemporaryDirectory() as temp_dir:
             config_path = Path(temp_dir) / "config.yaml"
             config_path.write_text(
                 "\n".join(
                     [
-                        "reasoning_content_path: custom.sqlite3",
+                        "mysql_host: db.internal",
+                        "mysql_port: 3308",
+                        "mysql_user: app",
+                        "mysql_password: pass",
+                        "mysql_database: cache",
                     ]
                 ),
                 encoding="utf-8",
@@ -217,9 +232,11 @@ class ConfigTests(unittest.TestCase):
 
             config = ProxyConfig.from_file(config_path=config_path)
 
-        self.assertEqual(
-            config.reasoning_content_path, Path(temp_dir) / "custom.sqlite3"
-        )
+        self.assertEqual(config.mysql.host, "db.internal")
+        self.assertEqual(config.mysql.port, 3308)
+        self.assertEqual(config.mysql.user, "app")
+        self.assertEqual(config.mysql.password, "pass")
+        self.assertEqual(config.mysql.database, "cache")
 
     def test_cursor_reasoning_display_can_be_disabled_from_config(self) -> None:
         with TemporaryDirectory() as temp_dir:

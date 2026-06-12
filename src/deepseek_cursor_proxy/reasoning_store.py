@@ -2,11 +2,38 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
-import sqlite3
 import threading
 import time
 from typing import Any
+
+from .config import MysqlConfig
+
+try:
+    import pymysql
+except ImportError:  # pragma: no cover - exercised when pymysql is absent
+    pymysql = None  # type: ignore[assignment]
+
+CREATE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS reasoning_cache (
+    cache_key VARCHAR(768) NOT NULL,
+    reasoning MEDIUMTEXT NOT NULL,
+    message_json MEDIUMTEXT NOT NULL,
+    created_at DOUBLE NOT NULL,
+    PRIMARY KEY (cache_key),
+    KEY idx_created_at (created_at)
+) ENGINE=InnoDB
+  DEFAULT CHARSET=utf8mb4
+  COLLATE=utf8mb4_unicode_ci
+"""
+
+UPSERT_SQL = """
+INSERT INTO reasoning_cache (cache_key, reasoning, message_json, created_at)
+VALUES (%s, %s, %s, %s)
+ON DUPLICATE KEY UPDATE
+    reasoning = VALUES(reasoning),
+    message_json = VALUES(message_json),
+    created_at = VALUES(created_at)
+"""
 
 
 def normalize_tool_call(tool_call: dict[str, Any]) -> dict[str, Any]:
@@ -136,10 +163,6 @@ def scoped_reasoning_keys(message: dict[str, Any], scope: str) -> list[str]:
         for tool_call in (message.get("tool_calls") or [])
         if isinstance(tool_call, dict)
     )
-    # Recovery-of-last-resort key. Catches the case where a streaming response
-    # was interrupted (user pressed Stop) before the tool_call.id chunk arrived,
-    # so neither tool_call_id nor tool_call_signature (which canonicalizes
-    # arguments) survives the round-trip through Cursor's transcript.
     keys.extend(
         f"scope:{scope}:tool_name:{tool_name}" for tool_name in tool_call_names(message)
     )
@@ -171,79 +194,176 @@ def portable_reasoning_keys(
         if isinstance(tool_call, dict)
     )
     keys.extend(
-        f"namespace:{cache_namespace}:turn:{turn_signature}:" f"tool_name:{tool_name}"
+        f"namespace:{cache_namespace}:turn:{turn_signature}:tool_name:{tool_name}"
         for tool_name in tool_call_names(message)
     )
     return keys
 
 
+class _InMemoryBackend:
+    def __init__(self) -> None:
+        self._rows: dict[str, tuple[str, str, float]] = {}
+
+    def close(self) -> None:
+        return
+
+    def put(self, key: str, reasoning: str, message_json: str, created_at: float) -> None:
+        self._rows[key] = (reasoning, message_json, created_at)
+
+    def get(self, key: str) -> str | None:
+        row = self._rows.get(key)
+        if row is None:
+            return None
+        return row[0]
+
+    def count(self) -> int:
+        return len(self._rows)
+
+    def clear(self) -> int:
+        count = len(self._rows)
+        self._rows.clear()
+        return count
+
+    def delete_older_than(self, cutoff: float) -> int:
+        expired = [key for key, (_, _, created_at) in self._rows.items() if created_at < cutoff]
+        for key in expired:
+            del self._rows[key]
+        return len(expired)
+
+    def trim_to_max_rows(self, max_rows: int) -> int:
+        if len(self._rows) <= max_rows:
+            return 0
+        keep_keys = {
+            key
+            for key, _ in sorted(
+                self._rows.items(),
+                key=lambda item: item[1][2],
+                reverse=True,
+            )[:max_rows]
+        }
+        expired = [key for key in self._rows if key not in keep_keys]
+        for key in expired:
+            del self._rows[key]
+        return len(expired)
+
+
+class _MysqlBackend:
+    def __init__(self, mysql_config: MysqlConfig) -> None:
+        if pymysql is None:
+            raise RuntimeError(
+                "PyMySQL is required for MySQL reasoning cache storage. "
+                "Install the package dependencies and retry."
+            )
+        self._conn = pymysql.connect(
+            host=mysql_config.host,
+            port=mysql_config.port,
+            user=mysql_config.user,
+            password=mysql_config.password,
+            database=mysql_config.database,
+            charset="utf8mb4",
+            autocommit=False,
+        )
+        with self._conn.cursor() as cursor:
+            cursor.execute(CREATE_TABLE_SQL)
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def put(self, key: str, reasoning: str, message_json: str, created_at: float) -> None:
+        with self._conn.cursor() as cursor:
+            cursor.execute(UPSERT_SQL, (key, reasoning, message_json, created_at))
+
+    def get(self, key: str) -> str | None:
+        with self._conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT reasoning FROM reasoning_cache WHERE cache_key = %s",
+                (key,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return str(row[0])
+
+    def count(self) -> int:
+        with self._conn.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) FROM reasoning_cache")
+            row = cursor.fetchone()
+        return int(row[0] if row else 0)
+
+    def clear(self) -> int:
+        count = self.count()
+        with self._conn.cursor() as cursor:
+            cursor.execute("DELETE FROM reasoning_cache")
+        return count
+
+    def delete_older_than(self, cutoff: float) -> int:
+        with self._conn.cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM reasoning_cache WHERE created_at < %s",
+                (cutoff,),
+            )
+            return cursor.rowcount if cursor.rowcount != -1 else 0
+
+    def trim_to_max_rows(self, max_rows: int) -> int:
+        with self._conn.cursor() as cursor:
+            cursor.execute(
+                """
+                DELETE FROM reasoning_cache
+                WHERE cache_key NOT IN (
+                    SELECT cache_key FROM (
+                        SELECT cache_key
+                        FROM reasoning_cache
+                        ORDER BY created_at DESC
+                        LIMIT %s
+                    ) AS keep_rows
+                )
+                """,
+                (max_rows,),
+            )
+            return cursor.rowcount if cursor.rowcount != -1 else 0
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+
 class ReasoningStore:
     def __init__(
         self,
-        reasoning_content_path: str | Path,
+        mysql_config: MysqlConfig | str,
         max_age_seconds: int | None = None,
         max_rows: int | None = None,
     ) -> None:
         self.max_age_seconds = max_age_seconds
         self.max_rows = max_rows
-        if str(reasoning_content_path) == ":memory:":
-            self.reasoning_content_path: str | Path = ":memory:"
-        else:
-            self.reasoning_content_path = Path(reasoning_content_path).expanduser()
-            self.reasoning_content_path.parent.mkdir(
-                mode=0o700, parents=True, exist_ok=True
-            )
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(
-            self.reasoning_content_path, check_same_thread=False
-        )
-        if isinstance(self.reasoning_content_path, Path):
-            self.reasoning_content_path.chmod(0o600)
-        self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS reasoning_cache (
-                key TEXT PRIMARY KEY,
-                reasoning TEXT NOT NULL,
-                message_json TEXT NOT NULL,
-                created_at REAL NOT NULL
+        if mysql_config == ":memory:":
+            self._backend: _InMemoryBackend | _MysqlBackend = _InMemoryBackend()
+        elif isinstance(mysql_config, MysqlConfig):
+            self._backend = _MysqlBackend(mysql_config)
+        else:
+            raise TypeError(
+                "ReasoningStore expects MysqlConfig or ':memory:' for tests"
             )
-            """
-        )
-        self._conn.commit()
         self.prune()
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            self._backend.close()
 
     def put(self, key: str, reasoning: str, message: dict[str, Any]) -> None:
         if not isinstance(reasoning, str):
             return
         message_json = json.dumps(message, ensure_ascii=False, sort_keys=True)
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO reasoning_cache(key, reasoning, message_json, created_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    reasoning = excluded.reasoning,
-                    message_json = excluded.message_json,
-                    created_at = excluded.created_at
-                """,
-                (key, reasoning, message_json, time.time()),
-            )
+            self._backend.put(key, reasoning, message_json, time.time())
             self._prune_locked()
-            self._conn.commit()
+            if isinstance(self._backend, _MysqlBackend):
+                self._backend.commit()
 
     def get(self, key: str) -> str | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT reasoning FROM reasoning_cache WHERE key = ?",
-                (key,),
-            ).fetchone()
-        if row is None:
-            return None
-        return str(row[0])
+            return self._backend.get(key)
 
     def store_assistant_message(
         self,
@@ -306,40 +426,24 @@ class ReasoningStore:
 
     def clear(self) -> int:
         with self._lock:
-            row = self._conn.execute("SELECT COUNT(*) FROM reasoning_cache").fetchone()
-            count = int(row[0] if row else 0)
-            self._conn.execute("DELETE FROM reasoning_cache")
-            self._conn.commit()
+            count = self._backend.clear()
+            if isinstance(self._backend, _MysqlBackend):
+                self._backend.commit()
         return count
 
     def prune(self) -> int:
         with self._lock:
             deleted = self._prune_locked()
-            self._conn.commit()
+            if isinstance(self._backend, _MysqlBackend):
+                self._backend.commit()
         return deleted
 
     def _prune_locked(self) -> int:
         deleted = 0
         if self.max_age_seconds is not None and self.max_age_seconds > 0:
             cutoff = time.time() - self.max_age_seconds
-            cursor = self._conn.execute(
-                "DELETE FROM reasoning_cache WHERE created_at < ?",
-                (cutoff,),
-            )
-            deleted += cursor.rowcount if cursor.rowcount != -1 else 0
+            deleted += self._backend.delete_older_than(cutoff)
 
         if self.max_rows is not None and self.max_rows > 0:
-            cursor = self._conn.execute(
-                """
-                DELETE FROM reasoning_cache
-                WHERE key NOT IN (
-                    SELECT key
-                    FROM reasoning_cache
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                )
-                """,
-                (self.max_rows,),
-            )
-            deleted += cursor.rowcount if cursor.rowcount != -1 else 0
+            deleted += self._backend.trim_to_max_rows(self.max_rows)
         return deleted
